@@ -1,5 +1,7 @@
 "use server";
 
+import { checkBotId } from "botid/server";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { sendGraphMail, type GraphMailConfig } from "@/lib/graph-mail";
 import { projectTypes, site, type ProjectType } from "@/content/site";
@@ -71,10 +73,6 @@ function validateValues(values: ConsultationFormValues) {
     fieldErrors.details = "Keep the details under 1,600 characters.";
   }
 
-  if (values.website) {
-    fieldErrors.form = "Something went wrong. Please try again.";
-  }
-
   return fieldErrors;
 }
 
@@ -110,17 +108,85 @@ function getEnvConfig(): EnvConfig {
   };
 }
 
-function isRateLimited(values: ConsultationFormValues) {
-  const key = values.email.toLowerCase();
+function isRateLimited(keys: string[]) {
   const now = Date.now();
-  const previousSubmission = lastSubmissionByKey.get(key);
+  const limited = keys.some((key) => {
+    const previousSubmission = lastSubmissionByKey.get(key);
+    return previousSubmission !== undefined && now - previousSubmission < 30_000;
+  });
 
-  if (previousSubmission && now - previousSubmission < 30_000) {
-    return true;
+  for (const key of keys) {
+    lastSubmissionByKey.set(key, now);
   }
 
-  lastSubmissionByKey.set(key, now);
-  return false;
+  return limited;
+}
+
+// Spam signals. A match is dropped silently: the sender still lands on
+// /thank-you, so bots get no feedback, but no email goes out.
+const blockedPhoneDigits = new Set(["12025551094", "2025551094"]);
+const blockedLinkHosts = [
+  "share.google",
+  "goo.gl",
+  "bit.ly",
+  "tinyurl.com",
+  "t.co",
+  "t.me",
+  "rebrand.ly",
+  "cutt.ly",
+  "is.gd",
+  "ow.ly",
+];
+const urlPattern = /\b(?:https?:\/\/|www\.)[^\s<>"']+/gi;
+
+function linkHost(url: string) {
+  try {
+    const withScheme = url.startsWith("www.") ? `https://${url}` : url;
+    return new URL(withScheme).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+function spamReason(values: ConsultationFormValues): string | null {
+  if (values.website) {
+    return "honeypot";
+  }
+
+  const phoneDigits = values.phone.replace(/\D/g, "");
+  if (phoneDigits && blockedPhoneDigits.has(phoneDigits)) {
+    return "blocked phone";
+  }
+
+  const links = values.details.match(urlPattern) ?? [];
+  const hosts = links.map(linkHost);
+
+  if (
+    hosts.some((host) =>
+      blockedLinkHosts.some(
+        (blocked) => host === blocked || host.endsWith(`.${blocked}`),
+      ),
+    )
+  ) {
+    return "blocked link host";
+  }
+
+  if (links.length > 0) {
+    const wordsWithoutLinks = values.details
+      .replace(urlPattern, " ")
+      .split(/\s+/)
+      .filter((word) => /[a-z]/i.test(word));
+
+    if (wordsWithoutLinks.length < 4) {
+      return "link with almost no text";
+    }
+  }
+
+  if (/https?:\/\/|www\./i.test(values.fullName)) {
+    return "link in name";
+  }
+
+  return null;
 }
 
 function escapeHtml(value: string) {
@@ -161,12 +227,15 @@ function buildLeadEmail(values: ConsultationFormValues) {
   `;
 }
 
+// The auto-reply goes to whatever address was typed into the form, so it
+// must never repeat anything the sender wrote. Otherwise spammers use the
+// form to send their links to other people from our domain.
 function buildAutoReplyEmail(values: ConsultationFormValues) {
   return `
-    <p>Hi ${escapeHtml(values.fullName)},</p>
+    <p>Hi,</p>
     <p>Thanks for getting in touch with ${escapeHtml(site.name)}. We have your note and will reply within one business day.</p>
     <p><strong>Project type:</strong> ${escapeHtml(values.projectType)}</p>
-    <p>${escapeHtml(values.details).replaceAll("\n", "<br>")}</p>
+    <p>If you did not fill in our contact form, you can ignore this email.</p>
     <p>${escapeHtml(site.owner.name)}<br>${escapeHtml(site.legalName)}</p>
   `;
 }
@@ -199,7 +268,28 @@ export async function submitConsultationRequest(
     );
   }
 
-  if (isRateLimited(values)) {
+  const verification = await checkBotId();
+  const reason = verification.isBot ? "botid" : spamReason(values);
+  if (reason) {
+    console.warn("Consultation form: dropped as spam", {
+      reason,
+      email: values.email,
+      phone: values.phone,
+    });
+    redirect("/thank-you");
+  }
+
+  const requestHeaders = await headers();
+  const ip =
+    requestHeaders.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    requestHeaders.get("x-real-ip")?.trim() ||
+    "";
+  const rateLimitKeys = [`email:${values.email.toLowerCase()}`];
+  if (ip) {
+    rateLimitKeys.push(`ip:${ip}`);
+  }
+
+  if (isRateLimited(rateLimitKeys)) {
     return errorState(values, "Please wait a moment before sending again.", {
       form: "Please wait a moment before sending again.",
     });
